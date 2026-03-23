@@ -8,6 +8,7 @@
 //! - `#![no_main]`：不使用标准的 `main` 入口，自定义裸函数 `_start` 作为入口
 //! - 裸函数（naked function）：不生成函数序言/尾声，可在无栈环境下执行
 //! - SBI（Supervisor Binary Interface）：S 态软件向 M 态固件请求服务的标准接口
+//! - MMIO 串口：直接访问 QEMU virt 平台 UART0，实现 S 态字符输出
 //!
 //! 教程阅读建议：
 //!
@@ -24,9 +25,12 @@
 // 非 RISC-V64 架构允许死代码（用于 cargo publish --dry-run 在主机上通过编译）
 #![cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 
-// 引入 SBI 调用库，提供 console_putchar（输出字符）和 shutdown（关机）功能
+mod uart;
+// 引入 T2L1 组件 crate 的串口驱动：通过 MMIO 直接输出字符
+use uart::{Console, Ns16550aUart, VIRT_UART0};
+// 引入 SBI 的关机能力
 // 启用 nobios 特性后，tg_sbi 内建了 M-mode 启动代码，无需外部 SBI 固件
-use tg_sbi::{console_putchar, shutdown};
+use tg_sbi::shutdown;
 
 /// S 态程序入口点。
 ///
@@ -60,12 +64,12 @@ unsafe extern "C" fn _start() -> ! {
 
 /// S 态主函数：打印 "Hello, world!" 并关机。
 ///
-/// 通过 SBI 的 `console_putchar` 逐字节输出字符串，
+/// 通过 S 态 NS16550a 串口驱动（MMIO）逐字节输出字符串，
 /// 然后调用 `shutdown` 正常关机退出 QEMU。
 extern "C" fn rust_main() -> ! {
-    for c in b"Hello, world!\n" {
-        console_putchar(*c);
-    }
+    let mut uart = Ns16550aUart::new(VIRT_UART0);
+    uart.init();
+    uart.put_str("Hello, world!\n");
     shutdown(false) // false 表示正常关机
 }
 

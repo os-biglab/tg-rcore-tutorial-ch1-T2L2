@@ -1,24 +1,25 @@
-# ch1-T2L1 整体架构总览
+# ch1-T2L2 整体架构总览
 
-本文描述 `tg-rcore-tutorial-ch1-T2L1` 作为一个独立最小内核 crate 的实现结构、执行路径与模块分工。
+本文描述 `tg-rcore-tutorial-ch1-T2L2` 作为一个独立最小内核 crate 的实现结构、执行路径与模块分工。
 
 ## 1. 系统定位
 
-`ch1-T2L1` 是一个运行在 RISC-V S 态的 `no_std` 裸机最小内核样例，功能包括：
+`ch1-T2L2` 是一个运行在 RISC-V S 态的 `no_std` 裸机最小内核样例，功能包括：
 
 - 最小启动：手动设置栈指针并跳转到 Rust 入口；
-- S-Mode 串口输出：通过 NS16550a MMIO 设备输出字符；
-- 关机收口：在完成输出后调用 SBI 关机接口；
+- S-Mode 串口输出：通过 NS16550a MMIO 设备输出启动提示；
+- 时钟中断：通过 `set_timer` 周期性触发 timer interrupt，并定时输出字符；
+- 关机收口：在输出若干次后调用 SBI 关机接口；
 - 最小异常处理：`panic` 时以异常状态退出。
 
-该项目强调“教学可读性”和“最小闭环”，目标不是构建完整操作系统，而是演示裸机内核如何在没有标准库的情况下完成基本 I/O。
+该项目强调“教学可读性”和“最小闭环”，目标不是构建完整操作系统，而是演示裸机内核如何同时完成串口输出、定时中断与 trap 返回。
 
 ---
 
 ## 2. 目录与模块职责
 
 ```text
-tg-rcore-tutorial-ch1-T2L1/
+tg-rcore-tutorial-ch1-T2L2/
 ├── .cargo/config.toml      # 目标平台与 QEMU runner
 ├── build.rs                # 生成 linker.ld，定义 M/S 态段布局
 ├── Cargo.toml              # 包信息与依赖
@@ -27,13 +28,13 @@ tg-rcore-tutorial-ch1-T2L1/
 │   ├── ARCHITECTURE_OVERVIEW.md
 │   └── INCREMENTAL_IMPLEMENTATION_REPORT.md
 └── src/
-    ├── main.rs             # 入口、主函数、panic 处理
-    └── lib.rs (crate T2L1) # S-Mode UART MMIO 输出组件
+    ├── main.rs             # 入口、trap 向量、定时输出、panic 处理
+    └── uart.rs             # S-Mode UART MMIO 输出组件
 ```
 
 其中：
-- `ch1-T2L1` 负责“内核入口 + 启动流程 + 最终调用”；
-- `tg-rcore-tutorial-T2L1` 负责“串口驱动 + 字符输出抽象”。
+- `ch1-T2L2` 负责“内核入口 + 时钟中断编排 + 最终调用”；
+- `uart.rs` 负责“串口驱动 + 字符输出抽象”。
 
 ---
 
@@ -46,13 +47,30 @@ tg-rcore-tutorial-ch1-T2L1/
       │
       ├── 业务层 `rust_main`
       │        ├── 初始化 UART（`Ns16550aUart::init`）
-      │        ├── 通过 MMIO 输出字符串（`put_str`）
-      │        └── 调用 `shutdown(false)`
+      │        ├── 设置 `stvec` 指向 S 态 trap 入口
+      │        ├── 打开 `sie.stimer` 与 `sstatus.sie`
+      │        ├── 通过 `set_timer` 安排下一次中断
+      │        └── 使用 `wfi` 等待中断
       │
       └── 错误层 `panic_handler`
                └── 调用 `shutdown(true)`
 
-组件库层（tg-rcore-tutorial-T2L1）
+S 态 trap 层（`__s_trap_entry` + `supervisor_trap_handler`）
+      │
+      ├── 保存/恢复通用寄存器
+      ├── 读取 `scause`
+      ├── 匹配 `SupervisorTimer` / `UserTimer`
+      ├── 定时输出 `tick`
+      └── 重新编程下一次 timer
+
+M 态 SBI 层（`tg-rcore-tutorial-sbi`）
+      │
+      ├── 接收 S 态 `ecall`
+      ├── 处理 `set_timer` 请求
+      ├── 将 machine timer interrupt 转发为 `STIP`
+      └── 处理 `shutdown`
+
+组件库层（`uart.rs`）
       │
       ├── `Console` trait：字符输出抽象
       ├── `Ns16550aUart`：NS16550a 串口 MMIO 实现
@@ -62,7 +80,7 @@ tg-rcore-tutorial-ch1-T2L1/
       │
       ├── QEMU virt machine
       ├── NS16550a UART MMIO 寄存器
-      └── tg-sbi 的 nobios 关机路径
+      └── CLINT / timer 相关中断链路
 ```
 
 ---
@@ -84,12 +102,14 @@ tg-rcore-tutorial-ch1-T2L1/
 3. 跳转到 S-mode `_start`；
 4. `_start` 将 `sp` 置于静态栈顶；
 5. 跳转到 `rust_main`；
-6. `rust_main` 初始化 UART，输出 `Hello, world!`；
-7. 调用 `shutdown(false)` 正常退出。
+6. `rust_main` 初始化 UART，设置 trap 向量与 timer；
+7. S 态通过 `wfi` 等待定时器中断；
+8. 中断到来后进入 `stvec`，输出 `tick`，并安排下一次 timer；
+9. 输出若干次后调用 `shutdown(false)` 正常退出。
 
 ---
 
-## 5. 组件库职责
+## 5. 组件与 trap 职责
 
 ### 5.1 `Console` trait
 
@@ -98,7 +118,7 @@ tg-rcore-tutorial-ch1-T2L1/
 - `put_char(ch)`：输出单个字符；
 - `put_str(s)`：默认实现，逐字节输出字符串。
 
-这使得上层代码只关心“写字符串”，不关心设备寄存器细节。
+这使得 trap handler 和 `rust_main` 只关心“写字符串”，不关心设备寄存器细节。
 
 ### 5.2 `Ns16550aUart`
 
@@ -108,7 +128,27 @@ tg-rcore-tutorial-ch1-T2L1/
 - `init()`：配置 `MCR` 与 `IER`；
 - `put_char()`：轮询 `LSR` 的 `THR_EMPTY` 位，等待发送缓冲区可写，再写入 `THR`。
 
-该实现保持了教学代码常见的“最少抽象层数”，便于理解 MMIO 访问模式。
+### 5.3 S 态 trap 入口
+
+`__s_trap_entry` 负责：
+
+- 手工保存寄存器；
+- 调用 `supervisor_trap_handler()`；
+- 恢复寄存器；
+- 执行 `sret` 返回到被打断的 S 态上下文。
+
+这是本章和 T2L1 的最大差异：T2L1 只有“输出 + 关机”，T2L2 还包含“中断入口 + 返回”。
+
+### 5.4 M 态 timer 转发
+
+`tg-sbi` 的 M 态入口负责把 machine timer interrupt 转成 S 态可见的 `STIP`：
+
+- M 态接收底层 timer interrupt；
+- 清除/重编定时器相关状态；
+- 将 pending 位转发给 S 态；
+- 返回后由 S 态 trap handler 处理。
+
+这一步是 `ch1-T2L2` 能看到 `tick` 的关键。
 
 ---
 
@@ -116,8 +156,8 @@ tg-rcore-tutorial-ch1-T2L1/
 
 ### 6.1 关键依赖
 
-- `tg-rcore-tutorial-sbi`：提供 `shutdown`；
-- `tg-rcore-tutorial-T2L1`：提供 S-Mode UART 驱动与 `Console` 抽象。
+- `tg-rcore-tutorial-sbi`：提供 `set_timer`、`shutdown`，以及 `nobios` 模式下的 M 态入口与 timer 转发；
+- `riscv`：提供 `stvec`、`sie`、`sstatus`、`scause`、`time` 等 CSR 访问。
 
 ### 6.2 `.cargo/config.toml`
 
@@ -135,8 +175,8 @@ tg-rcore-tutorial-ch1-T2L1/
 
 为保持教学最小实现，当前未实现：
 
-- 中断驱动 UART；
-- 输入路径与回显；
+- 通用中断分发框架；
+- 中断驱动 UART 输入；
 - 缓冲区与异步输出；
 - 多设备选择与设备枚举；
 - 高级日志系统与格式化打印宏。
@@ -149,6 +189,6 @@ tg-rcore-tutorial-ch1-T2L1/
 
 1. 为 UART 增加读取接口与中断处理；
 2. 将 `Console` 扩展为更通用的字符设备抽象；
-3. 引入格式化输出宏，统一上层打印路径；
-4. 将 `VIRT_UART0` 与寄存器偏移整理为更完整的设备定义；
+3. 抽出统一的 trap 框架，复用保存/恢复模板；
+4. 将 `tick/done` 的定时输出改成更完整的节拍日志；
 5. 在 `ch1` 的基础上复用该组件到后续章节。

@@ -1,6 +1,6 @@
 [package]
-name = "tg-rcore-tutorial-ch1-T2L1"
-description = "ch1-T2L1: ch1+支持UART串口输出，使用轮询而不是中断"
+name = "tg-rcore-tutorial-ch1-T2L2"
+description = "ch1-T2L2: ch1+支持UART串口输出，使用轮询而不是中断"
 version = "0.0.1-preview.1"
 edition = "2024"
 authors = ["YdrMaster <ydrml@hotmail.com>","Yifan Wang<w-yf22@mails.tsinghua.edu.cn>","Yu Chen <yuchen@tsinghua.edu.cn>"]
@@ -19,4 +19,5 @@ panic = "abort"
 panic = "abort"
 
 [dependencies]
-tg-sbi = { package = "tg-rcore-tutorial-sbi", version = "0.4.8", features = ["nobios"] }
+tg-sbi = { package = "tg-rcore-tutorial-sbi-T2L2", version = "0.0.1-preview.2", features = ["nobios"] }
+riscv = "0.10.1"

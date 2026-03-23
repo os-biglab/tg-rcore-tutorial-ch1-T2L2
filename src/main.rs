@@ -28,9 +28,125 @@
 mod uart;
 // 引入 T2L1 组件 crate 的串口驱动：通过 MMIO 直接输出字符
 use uart::{Console, Ns16550aUart, VIRT_UART0};
+use riscv::register::{scause, sstatus, stvec, time};
 // 引入 SBI 的关机能力
 // 启用 nobios 特性后，tg_sbi 内建了 M-mode 启动代码，无需外部 SBI 固件
-use tg_sbi::shutdown;
+use tg_sbi::{set_timer, shutdown};
+
+/// 时钟中断间隔（QEMU virt 下约 12.5MHz，125000 tick 约 10ms）。
+const TIMER_INTERVAL: u64 = 500_0000;
+/// 定时输出字符的总次数（到达后自动关机，便于实验验证）。
+const TIMER_OUTPUT_TIMES: usize = 6;
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .align 2
+    .globl __s_trap_entry
+__s_trap_entry:
+    addi sp, sp, -(30 * 8)
+    sd ra,  0 * 8(sp)
+    sd gp,  1 * 8(sp)
+    sd tp,  2 * 8(sp)
+    sd t0,  3 * 8(sp)
+    sd t1,  4 * 8(sp)
+    sd t2,  5 * 8(sp)
+    sd s0,  6 * 8(sp)
+    sd s1,  7 * 8(sp)
+    sd a0,  8 * 8(sp)
+    sd a1,  9 * 8(sp)
+    sd a2, 10 * 8(sp)
+    sd a3, 11 * 8(sp)
+    sd a4, 12 * 8(sp)
+    sd a5, 13 * 8(sp)
+    sd a6, 14 * 8(sp)
+    sd a7, 15 * 8(sp)
+    sd s2, 16 * 8(sp)
+    sd s3, 17 * 8(sp)
+    sd s4, 18 * 8(sp)
+    sd s5, 19 * 8(sp)
+    sd s6, 20 * 8(sp)
+    sd s7, 21 * 8(sp)
+    sd s8, 22 * 8(sp)
+    sd s9, 23 * 8(sp)
+    sd s10,24 * 8(sp)
+    sd s11,25 * 8(sp)
+    sd t3, 26 * 8(sp)
+    sd t4, 27 * 8(sp)
+    sd t5, 28 * 8(sp)
+    sd t6, 29 * 8(sp)
+
+    call {trap_handler}
+
+    ld ra,  0 * 8(sp)
+    ld gp,  1 * 8(sp)
+    ld tp,  2 * 8(sp)
+    ld t0,  3 * 8(sp)
+    ld t1,  4 * 8(sp)
+    ld t2,  5 * 8(sp)
+    ld s0,  6 * 8(sp)
+    ld s1,  7 * 8(sp)
+    ld a0,  8 * 8(sp)
+    ld a1,  9 * 8(sp)
+    ld a2, 10 * 8(sp)
+    ld a3, 11 * 8(sp)
+    ld a4, 12 * 8(sp)
+    ld a5, 13 * 8(sp)
+    ld a6, 14 * 8(sp)
+    ld a7, 15 * 8(sp)
+    ld s2, 16 * 8(sp)
+    ld s3, 17 * 8(sp)
+    ld s4, 18 * 8(sp)
+    ld s5, 19 * 8(sp)
+    ld s6, 20 * 8(sp)
+    ld s7, 21 * 8(sp)
+    ld s8, 22 * 8(sp)
+    ld s9, 23 * 8(sp)
+    ld s10,24 * 8(sp)
+    ld s11,25 * 8(sp)
+    ld t3, 26 * 8(sp)
+    ld t4, 27 * 8(sp)
+    ld t5, 28 * 8(sp)
+    ld t6, 29 * 8(sp)
+    addi sp, sp, (30 * 8)
+    sret
+"#,
+    trap_handler = sym supervisor_trap_handler,
+);
+
+#[cfg(target_arch = "riscv64")]
+unsafe extern "C" {
+    fn __s_trap_entry();
+}
+
+#[cfg(target_arch = "riscv64")]
+extern "C" fn supervisor_trap_handler() {
+    use scause::{Interrupt, Trap};
+
+    static mut OUTPUT_COUNT: usize = 0;
+
+    match scause::read().cause() {
+        Trap::Interrupt(Interrupt::SupervisorTimer) => {
+            set_timer(u64::MAX);
+            let mut uart = Ns16550aUart::new(VIRT_UART0);
+            unsafe {
+                uart.put_str("tick\n");
+                OUTPUT_COUNT += 1;
+                if OUTPUT_COUNT >= TIMER_OUTPUT_TIMES {
+                    uart.put_str("[ch1-T2L2] done\n");
+                    shutdown(false);
+                }
+            }
+            set_timer(time::read64() + TIMER_INTERVAL);
+        }
+        Trap::Interrupt(_) => {
+            let mut uart = Ns16550aUart::new(VIRT_UART0);
+            uart.put_str("[INT] ignored\n");
+        }
+        Trap::Exception(_) => shutdown(true),
+    }
+}
 
 /// S 态程序入口点。
 ///
@@ -62,15 +178,32 @@ unsafe extern "C" fn _start() -> ! {
     )
 }
 
-/// S 态主函数：打印 "Hello, world!" 并关机。
+/// S 态主函数：初始化时钟中断并定时输出字符。
 ///
-/// 通过 S 态 NS16550a 串口驱动（MMIO）逐字节输出字符串，
-/// 然后调用 `shutdown` 正常关机退出 QEMU。
+/// - 首先初始化 UART 并输出启动提示；
+/// - 然后设置 `stvec`、开启 S 态时钟中断并编程下一次定时器；
+/// - 后续每次时钟中断都在 trap 处理函数中输出一个字符。
 extern "C" fn rust_main() -> ! {
     let mut uart = Ns16550aUart::new(VIRT_UART0);
     uart.init();
-    uart.put_str("Hello, world!\n");
-    shutdown(false) // false 表示正常关机
+    uart.put_str("[ch1-T2L2] timer interrupt demo: ");
+
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        stvec::write(__s_trap_entry as *const () as usize, stvec::TrapMode::Direct);
+        riscv::register::sie::set_stimer();
+        sstatus::set_sie();
+        set_timer(time::read64() + TIMER_INTERVAL);
+    }
+
+    loop {
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack));
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        core::hint::spin_loop();
+    }
 }
 
 /// panic 处理函数。
